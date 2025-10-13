@@ -92,3 +92,362 @@
 # {'type': 'cm_matrix', 'dataset': 'train', 'true_0': {"predicted_0": 15562, "predicte_1": 666}, 'true_1': {"predicted_0": 3333, "predicted_1": 1444}}
 # {'type': 'cm_matrix', 'dataset': 'test', 'true_0': {"predicted_0": 15562, "predicte_1": 650}, 'true_1': {"predicted_0": 2490, "predicted_1": 1420}}
 #
+
+
+
+import gzip
+import json
+import os
+from pathlib import Path
+from typing import List, Tuple
+
+import numpy as np  
+import pandas as pd 
+from sklearn.compose import ColumnTransformer 
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (  
+    balanced_accuracy_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+)
+from sklearn.model_selection import GridSearchCV, StratifiedKFold  
+from sklearn.pipeline import Pipeline  
+from sklearn.preprocessing import OneHotEncoder  
+
+
+# -------------------------------------------------------------------
+# Utilidades de archivos
+# -------------------------------------------------------------------
+def _ensure_io_dirs():
+    Path("files/input").mkdir(parents=True, exist_ok=True)
+    Path("files/output").mkdir(parents=True, exist_ok=True)
+    Path("files/models").mkdir(parents=True, exist_ok=True)
+
+
+def _candidate_paths() -> List[Path]:
+    base = Path("files/input")
+    return [
+        base / "train_default_of_credit_card_clients.csv",
+        base / "test_default_of_credit_card_clients.csv",
+        base / "train_data.csv",
+        base / "test_data.csv",
+        base / "train_data.csv.zip",
+        base / "test_data.csv.zip",
+    ]
+
+
+def _read_csv_or_zip(path: Path) -> pd.DataFrame:
+    if path.suffix.lower() == ".zip":
+        import zipfile
+
+        with zipfile.ZipFile(path, "r") as zf:
+            members = [n for n in zf.namelist() if n.lower().endswith(".csv")]
+            if not members:
+                raise FileNotFoundError(f"No se encontró ningún CSV en: {path}")
+            with zf.open(members[0]) as f:
+                return pd.read_csv(f)
+    return pd.read_csv(path)
+
+
+def load_train_test() -> Tuple[pd.DataFrame, pd.DataFrame]:
+    _ensure_io_dirs()
+    candidates = _candidate_paths()
+
+    train = None
+    test = None
+
+    # Busca primero archivos que empiecen por "train_" y "test_"
+    for p in candidates:
+        if p.exists() and p.name.lower().startswith("train_"):
+            train = _read_csv_or_zip(p)
+            break
+    for p in candidates:
+        if p.exists() and p.name.lower().startswith("test_"):
+            test = _read_csv_or_zip(p)
+            break
+
+    if train is None or test is None:
+        raise FileNotFoundError(
+            "No se encontraron datasets de train/test en files/input/. "
+            "Coloca allí los CSV o ZIP esperados."
+        )
+    return train, test
+
+# ============================== #
+#         PASO 1: Limpieza       #
+# ============================== #
+# -------------------------------------------------------------------
+# Limpieza
+# -------------------------------------------------------------------
+"""
+    PASO 1 — Limpieza de datos:
+      - Renombrar 'default payment next month' -> 'default'
+      - Eliminar 'ID' si existe
+      - Normalizar EDUCATION (> 4 => 4)
+      - Eliminar registros con NA
+"""
+def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+
+    # Renombrar la variable objetivo
+    if "default payment next month" in df.columns:
+        df = df.rename(columns={"default payment next month": "default"})
+
+    # Eliminar ID si existe
+    if "ID" in df.columns:
+        df = df.drop(columns=["ID"])
+
+    # Normalizar EDUCATION (>4 => 4)
+    if "EDUCATION" in df.columns:
+        df.loc[df["EDUCATION"] > 4, "EDUCATION"] = 4
+
+    # Drop NAs
+    df = df.dropna().reset_index(drop=True)
+
+    return df
+
+# ============================== #
+#        PASO 2: Separar X/y     #
+# ============================== #
+
+def split_xy(
+    train_df: pd.DataFrame, test_df: pd.DataFrame, target: str = "default"
+) -> Tuple[pd.DataFrame, pd.Series, pd.DataFrame, pd.Series]:
+    
+    """
+PASO 2 — Separación X/y:
+    - X_train, y_train, X_test, y_test
+"""
+     
+    if target not in train_df.columns or target not in test_df.columns:
+        raise KeyError(f"No se encontró la columna objetivo '{target}' en train/test")
+
+    y_train = train_df[target].astype(int)
+    X_train = train_df.drop(columns=[target])
+
+    y_test = test_df[target].astype(int)
+    X_test = test_df.drop(columns=[target])
+
+    return X_train, y_train, X_test, y_test
+
+
+
+# ============================== #
+#        PASO 3: Pipeline        #
+# ============================== #
+
+# -------------------------------------------------------------------
+# Modelo
+# -------------------------------------------------------------------
+def build_pipeline(X: pd.DataFrame) -> Pipeline:
+    """
+    PASO 3 — Construcción del Pipeline:
+        - OneHotEncoder para categóricas
+        - RandomForestClassifier como estimador
+        - Pipeline(preprocesamiento, clf)
+    """
+    cat_cols = [
+        c
+        for c in ["SEX", "EDUCATION", "MARRIAGE", "PAY_0", "PAY_2", "PAY_3", "PAY_4", "PAY_5", "PAY_6"]
+        if c in X.columns
+    ]
+    num_cols = [c for c in X.columns if c not in cat_cols]
+
+    pre = ColumnTransformer(
+        transformers=[
+            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False), cat_cols),
+            ("num", "passthrough", num_cols),
+        ],
+        remainder="drop",
+        verbose_feature_names_out=False,
+    )
+
+    rf = RandomForestClassifier(
+        n_estimators=500, # ya probe con 300
+        class_weight=None,
+        random_state=42,
+        n_jobs=-1,
+    )
+
+    pipe = Pipeline(
+        steps=[
+            ("pre", pre),
+            ("clf", rf),
+        ]
+    )
+
+    return pipe
+
+# ============================== #
+#  PASO 4: Búsqueda de HP (CV)   #
+# ============================== #
+
+"""
+    PASO 4 — Optimización de hiperparámetros:
+      - GridSearchCV con StratifiedKFold(n_splits=10)
+      - scoring='balanced_accuracy'
+    """
+
+def fit_gridsearch(pipe: Pipeline, X: pd.DataFrame, y: pd.Series) -> GridSearchCV:
+    cv = StratifiedKFold(n_splits=10, shuffle=True, random_state=42)
+
+    #1) Rápido
+    param_grid = {
+        "clf__n_estimators": [500],
+        "clf__criterion": ["gini"],
+        "clf__max_depth": [None, 30],
+        "clf__min_samples_leaf": [1],
+        "clf__max_features": ["sqrt"],
+    }
+
+    # 2) Estándar
+    # param_grid = {
+    #     "clf__n_estimators": [500, 800],
+    #     "clf__criterion": ["gini", "entropy"],
+    #     "clf__max_depth": [None, 30, 40],
+    #     "clf__min_samples_leaf": [1, 2],
+    #     "clf__max_features": ["sqrt", "log2"],
+    #     "clf__bootstrap": [True],
+    # }
+    
+    # # 3) Alta probabilidad CM-train
+    # param_grid = {
+    #     "clf__n_estimators": [1200],# ya probe 300, 500 ,800
+    #     "clf__criterion": ["entropy"], # tenia "log_loss" y "entropy"
+    #     #"clf__class_weight": [None, "balanced"],
+    #     "clf__max_depth": [None], # ya probe 20, 30
+    #     "clf__min_samples_leaf": [3], # ya probe 2, 4 
+    #     "clf__max_features": ["log2"], # ya probe "log2"
+    #     "clf__bootstrap": [True], 
+    # }
+
+
+
+    gs = GridSearchCV(
+        estimator=pipe,
+        param_grid=param_grid,
+        cv=cv,
+        scoring="balanced_accuracy",
+        n_jobs=-1,
+        verbose=0,
+        refit=True,
+    )
+    gs.fit(X, y)
+    return gs
+
+
+
+
+# ============================== #
+#     PASO 5: Guardar modelo     #
+# ============================== #
+"""
+    PASO 5 — Guardar el modelo:
+      - Se guarda el objeto GridSearchCV comprimido (gzip) en files/models/model.pkl.gz
+    """
+
+def save_model_gz(model: GridSearchCV, path: str = "files/models/model.pkl.gz"):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wb") as f:
+        import pickle
+
+        pickle.dump(model, f)
+
+
+# ============================== #
+# PASO 6 y 7: Métricas y CMs     #
+# ============================== #
+
+
+# -------------------------------------------------------------------
+# Métricas y guardado
+# -------------------------------------------------------------------
+def _metrics_dict(y_true, y_pred, dataset: str) -> dict:
+    return {
+        "type": "metrics",
+        "dataset": dataset,
+        "precision": float(precision_score(y_true, y_pred, pos_label=0, zero_division=0)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+        "recall": float(recall_score(y_true, y_pred, pos_label=0, zero_division=0)),
+        "f1_score": float(f1_score(y_true, y_pred, pos_label=0, zero_division=0)),
+    }
+
+
+def _cm_dict(y_true, y_pred, dataset: str) -> dict:
+    cm = confusion_matrix(y_true, y_pred, labels=[0, 1])
+    tn, fp, fn, tp = cm.ravel()
+    return {
+        "type": "cm_matrix",
+        "dataset": dataset,
+        "true_0": {"predicted_0": int(tn), "predicted_1": int(fp)},
+        "true_1": {"predicted_0": int(fn), "predicted_1": int(tp)},
+    }
+
+
+def save_metrics_jsonlines(
+    y_train, y_train_pred, y_test, y_test_pred, path: str = "files/output/metrics.json"
+):
+    """
+    PASO 6 y PASO 7 — Guardado:
+      - Escribe 4 líneas (JSON Lines) en files/output/metrics.json:
+          1) métricas train
+          2) métricas test
+          3) cm_matrix train
+          4) cm_matrix test
+    """
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        _metrics_dict(y_train, y_train_pred, "train"),
+        _metrics_dict(y_test, y_test_pred, "test"),
+        _cm_dict(y_train, y_train_pred, "train"),
+        _cm_dict(y_test, y_test_pred, "test"),
+    ]
+    with open(path, "w", encoding="utf-8") as f:
+        for row in lines:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+
+# ============================== #
+#        Orquestador main        #
+# ============================== #
+
+
+# -------------------------------------------------------------------
+# Runner
+# -------------------------------------------------------------------
+def main():
+    # Soporte general: cargar datasets
+    train_df, test_df = load_train_test()
+
+    # PASO 1 — Limpieza
+    train_df = clean_dataframe(train_df)
+    test_df = clean_dataframe(test_df)
+
+    # PASO 2 — Separación X/y
+    X_train, y_train, X_test, y_test = split_xy(train_df, test_df, target="default")
+
+    # PASO 3 — Pipeline (OHE + RF)
+    pipe = build_pipeline(X_train)
+
+    # PASO 4 — GridSearchCV (balanced_accuracy, CV=10)
+    gs = fit_gridsearch(pipe, X_train, y_train)
+
+    # Predicciones (para pasos 6 y 7)
+    y_train_pred = gs.predict(X_train)
+    y_test_pred = gs.predict(X_test)
+
+    # PASO 5 — Guardar modelo (GridSearchCV comprimido)
+    save_model_gz(gs, "files/models/model.pkl.gz")
+
+    # PASO 6 y 7 — Métricas y Matrices de confusión (JSON Lines)
+    save_metrics_jsonlines(y_train, y_train_pred, y_test, y_test_pred, "files/output/metrics.json")
+
+
+
+if __name__ == "__main__":
+    main()
+
+
