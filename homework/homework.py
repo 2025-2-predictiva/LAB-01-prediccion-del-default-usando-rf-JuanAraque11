@@ -117,9 +117,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder  
 
 
-# -------------------------------------------------------------------
-# Utilidades de archivos
-# -------------------------------------------------------------------
+
 def _ensure_io_dirs():
     Path("files/input").mkdir(parents=True, exist_ok=True)
     Path("files/output").mkdir(parents=True, exist_ok=True)
@@ -175,12 +173,7 @@ def load_train_test() -> Tuple[pd.DataFrame, pd.DataFrame]:
         )
     return train, test
 
-# ============================== #
-#         PASO 1: Limpieza       #
-# ============================== #
-# -------------------------------------------------------------------
-# Limpieza
-# -------------------------------------------------------------------
+
 """
     PASO 1 — Limpieza de datos:
       - Renombrar 'default payment next month' -> 'default'
@@ -208,9 +201,6 @@ def clean_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
     return df
 
-# ============================== #
-#        PASO 2: Separar X/y     #
-# ============================== #
 
 def split_xy(
     train_df: pd.DataFrame, test_df: pd.DataFrame, target: str = "default"
@@ -234,13 +224,6 @@ PASO 2 — Separación X/y:
 
 
 
-# ============================== #
-#        PASO 3: Pipeline        #
-# ============================== #
-
-# -------------------------------------------------------------------
-# Modelo
-# -------------------------------------------------------------------
 def build_pipeline(X: pd.DataFrame) -> Pipeline:
     """
     PASO 3 — Construcción del Pipeline:
@@ -280,9 +263,6 @@ def build_pipeline(X: pd.DataFrame) -> Pipeline:
 
     return pipe
 
-# ============================== #
-#  PASO 4: Búsqueda de HP (CV)   #
-# ============================== #
 
 """
     PASO 4 — Optimización de hiperparámetros:
@@ -292,8 +272,6 @@ def build_pipeline(X: pd.DataFrame) -> Pipeline:
 
 def fit_gridsearch(pipe: Pipeline, X: pd.DataFrame, y: pd.Series) -> GridSearchCV:
     cv = StratifiedKFold(n_splits=10, shuffle=True, random_state=42)
-
-    #1) Rápido
     param_grid = {
         "clf__n_estimators": [500],
         "clf__criterion": ["gini"],
@@ -301,28 +279,6 @@ def fit_gridsearch(pipe: Pipeline, X: pd.DataFrame, y: pd.Series) -> GridSearchC
         "clf__min_samples_leaf": [1],
         "clf__max_features": ["sqrt"],
     }
-
-    # 2) Estándar
-    # param_grid = {
-    #     "clf__n_estimators": [500, 800],
-    #     "clf__criterion": ["gini", "entropy"],
-    #     "clf__max_depth": [None, 30, 40],
-    #     "clf__min_samples_leaf": [1, 2],
-    #     "clf__max_features": ["sqrt", "log2"],
-    #     "clf__bootstrap": [True],
-    # }
-    
-    # # 3) Alta probabilidad CM-train
-    # param_grid = {
-    #     "clf__n_estimators": [1200],# ya probe 300, 500 ,800
-    #     "clf__criterion": ["entropy"], # tenia "log_loss" y "entropy"
-    #     #"clf__class_weight": [None, "balanced"],
-    #     "clf__max_depth": [None], # ya probe 20, 30
-    #     "clf__min_samples_leaf": [3], # ya probe 2, 4 
-    #     "clf__max_features": ["log2"], # ya probe "log2"
-    #     "clf__bootstrap": [True], 
-    # }
-
 
 
     gs = GridSearchCV(
@@ -338,11 +294,6 @@ def fit_gridsearch(pipe: Pipeline, X: pd.DataFrame, y: pd.Series) -> GridSearchC
     return gs
 
 
-
-
-# ============================== #
-#     PASO 5: Guardar modelo     #
-# ============================== #
 """
     PASO 5 — Guardar el modelo:
       - Se guarda el objeto GridSearchCV comprimido (gzip) en files/models/model.pkl.gz
@@ -356,14 +307,6 @@ def save_model_gz(model: GridSearchCV, path: str = "files/models/model.pkl.gz"):
         pickle.dump(model, f)
 
 
-# ============================== #
-# PASO 6 y 7: Métricas y CMs     #
-# ============================== #
-
-
-# -------------------------------------------------------------------
-# Métricas y guardado
-# -------------------------------------------------------------------
 def _metrics_dict(y_true, y_pred, dataset: str) -> dict:
     return {
         "type": "metrics",
@@ -411,13 +354,8 @@ def save_metrics_jsonlines(
 
 
 # ============================== #
-#        Orquestador main        #
+#        Main        #
 # ============================== #
-
-
-# -------------------------------------------------------------------
-# Runner
-# -------------------------------------------------------------------
 def main():
     # Soporte general: cargar datasets
     train_df, test_df = load_train_test()
@@ -449,5 +387,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
